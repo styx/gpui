@@ -546,6 +546,9 @@ impl D3D11Renderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                // Windows windows have no external texture host, so nothing
+                // can be registered to draw.
+                PrimitiveBatch::ExternalTextures { .. } => Ok(()),
             }
             .with_context(|| {
                 format!(

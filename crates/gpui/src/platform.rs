@@ -22,11 +22,11 @@ mod visual_test;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
     BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
-    Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
-    GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
-    PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, SystemWindowTab, Task, TileId, Window,
-    WindowControlArea, point, px, size,
+    Edges, ExternalDragPayload, ExternalTextureHost, Font, FontId, FontMetrics, FontRun,
+    ForegroundExecutor, GlyphId, GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink,
+    Pixels, PlatformGestures, PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams,
+    RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, SystemWindowTab, Task,
+    TileId, Window, WindowControlArea, point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1511,6 +1511,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+    /// The renderer's host for external textures, or `None` when the renderer
+    /// cannot composite them.
+    fn external_texture_host(&self) -> Option<Arc<dyn ExternalTextureHost>> {
+        None
+    }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 

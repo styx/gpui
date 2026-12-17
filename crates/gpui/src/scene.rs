@@ -8,8 +8,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, ExternalTextureId, Hsla, Path,
+    PathCurve, PathTile, Pixels, Point, ScaledPixels, TextureSampling, TimedTransformation,
+    TransformationMatrix, path::PathTiles,
 };
 use smallvec::SmallVec;
 use std::{
@@ -91,6 +92,7 @@ pub struct Scene {
     pub monochrome_sprites: Vec<MonochromeSprite>,
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
+    pub external_textures: Vec<PaintExternalTexture>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
@@ -110,6 +112,7 @@ impl Scene {
         self.monochrome_sprites.clear();
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
+        self.external_textures.clear();
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
@@ -323,6 +326,9 @@ impl Scene {
             Primitive::PolychromeSprite(sprite) => self
                 .polychrome_sprites
                 .push(PolychromeSprite { order, ..*sprite }),
+            Primitive::ExternalTexture(texture) => self
+                .external_textures
+                .push(PaintExternalTexture { order, ..*texture }),
             Primitive::Surface(surface) => {
                 let mut surface = surface.clone();
                 surface.order = order;
@@ -429,6 +435,11 @@ impl Scene {
         sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
+        // By draw order alone: external textures that overlap can share one,
+        // and must then be drawn in the order they were painted.
+        sort_in_place(&mut self.external_textures, keys, |texture| {
+            (texture.order, 0)
+        });
         self.surfaces.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
@@ -495,6 +506,8 @@ impl Scene {
             subpixel_sprites_iter: self.subpixel_sprites.iter().peekable(),
             polychrome_sprites_start: 0,
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
+            external_textures_start: 0,
+            external_textures_iter: self.external_textures.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
@@ -571,6 +584,7 @@ enum PrimitiveKind {
     MonochromeSprite,
     SubpixelSprite,
     PolychromeSprite,
+    ExternalTexture,
     Surface,
     NativeView,
 }
@@ -591,6 +605,7 @@ impl PrimitiveKind {
             | Self::Quad
             | Self::Path
             | Self::Underline
+            | Self::ExternalTexture
             | Self::Surface
             | Self::NativeView) => kind,
         }
@@ -622,6 +637,7 @@ pub enum Primitive {
     MonochromeSprite(MonochromeSprite),
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
+    ExternalTexture(PaintExternalTexture),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
 }
@@ -637,6 +653,7 @@ impl Primitive {
             Primitive::MonochromeSprite(_) => PrimitiveKind::MonochromeSprite,
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
+            Primitive::ExternalTexture(_) => PrimitiveKind::ExternalTexture,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
         }
@@ -651,6 +668,7 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.bounds,
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
+            Primitive::ExternalTexture(texture) => &texture.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
@@ -665,6 +683,7 @@ impl Primitive {
             | Primitive::Path(_)
             | Primitive::Underline(_)
             | Primitive::PolychromeSprite(_)
+            | Primitive::ExternalTexture(_)
             | Primitive::Surface(_)
             | Primitive::NativeView(_) => TransformationMatrix::unit(),
         }
@@ -685,6 +704,7 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.content_mask,
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
+            Primitive::ExternalTexture(texture) => &texture.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
@@ -713,6 +733,8 @@ struct BatchIterator<'a> {
     subpixel_sprites_iter: Peekable<slice::Iter<'a, SubpixelSprite>>,
     polychrome_sprites_start: usize,
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
+    external_textures_start: usize,
+    external_textures_iter: Peekable<slice::Iter<'a, PaintExternalTexture>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
@@ -748,6 +770,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.polychrome_sprites_iter.peek().map(|s| s.order),
                 PrimitiveKind::PolychromeSprite,
+            ),
+            (
+                self.external_textures_iter.peek().map(|t| t.order),
+                PrimitiveKind::ExternalTexture,
             ),
             (
                 self.surfaces_iter.peek().map(|s| s.order),
@@ -890,6 +916,25 @@ impl<'a> Iterator for BatchIterator<'a> {
                     range: sprites_start..sprites_end,
                 })
             }
+            PrimitiveKind::ExternalTexture => {
+                let texture = self.external_textures_iter.next()?.texture;
+                let textures_start = self.external_textures_start;
+                let mut textures_end = textures_start + 1;
+                while self
+                    .external_textures_iter
+                    .next_if(|next| {
+                        (next.order, batch_kind) < max_order_and_kind && next.texture == texture
+                    })
+                    .is_some()
+                {
+                    textures_end += 1;
+                }
+                self.external_textures_start = textures_end;
+                Some(PrimitiveBatch::ExternalTextures {
+                    texture,
+                    range: textures_start..textures_end,
+                })
+            }
             PrimitiveKind::Surface => {
                 let surfaces_start = self.surfaces_start;
                 let mut surfaces_end = surfaces_start + 1;
@@ -951,6 +996,11 @@ pub enum PrimitiveBatch {
         texture_id: AtlasTextureId,
         range: Range<usize>,
     },
+    /// Consecutive [`Scene::external_textures`] that show the same texture.
+    ExternalTextures {
+        texture: ExternalTextureId,
+        range: Range<usize>,
+    },
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
 }
@@ -982,6 +1032,13 @@ impl PrimitiveBatch {
                     "polychrome sprites ({}) on atlas {}",
                     range.len(),
                     texture_id.index
+                )
+            }
+            Self::ExternalTextures { texture, range } => {
+                format!(
+                    "external textures ({}) of texture {}",
+                    range.len(),
+                    texture.get()
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
@@ -1169,6 +1226,32 @@ impl From<PolychromeSprite> for Primitive {
     }
 }
 
+/// A registered external texture painted into the scene by
+/// [`Window::paint_external_texture`](crate::Window::paint_external_texture).
+#[derive(Clone, Copy, Debug)]
+pub struct PaintExternalTexture {
+    /// The texture's position among the scene's other primitives.
+    pub order: DrawOrder,
+    /// Where the texture is drawn, stretched to fill these bounds.
+    pub bounds: Bounds<ScaledPixels>,
+    /// The clip applied to the texture.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// The texture to draw.
+    pub texture: ExternalTextureId,
+    /// The radii of the corners the texture is clipped to.
+    pub corner_radii: Corners<ScaledPixels>,
+    /// The texture's opacity, including that of the elements it was painted in.
+    pub opacity: f32,
+    /// How the texture is filtered when scaled.
+    pub sampling: TextureSampling,
+}
+
+impl From<PaintExternalTexture> for Primitive {
+    fn from(texture: PaintExternalTexture) -> Self {
+        Primitive::ExternalTexture(texture)
+    }
+}
+
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
 pub struct PaintSurface {
@@ -1328,7 +1411,8 @@ impl From<PaintedPath> for Primitive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{point, size};
+    use crate::{AtlasTextureKind, PathBuilder, TileId, point, px, size};
+    use std::num::NonZeroU64;
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -1384,6 +1468,104 @@ mod tests {
                 .collect(),
             scene.native_views.iter().map(|view| view.order).collect(),
         ]
+    }
+
+    fn external_texture(x: f32, texture: u64) -> PaintExternalTexture {
+        PaintExternalTexture {
+            order: 0,
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            texture: ExternalTextureId::new(NonZeroU64::new(texture).unwrap()),
+            corner_radii: Corners::default(),
+            opacity: 1.,
+            sampling: TextureSampling::Linear,
+        }
+    }
+
+    fn polychrome_sprite(x: f32) -> PolychromeSprite {
+        PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Polychrome,
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            corner_radii: Corners::default(),
+        }
+    }
+
+    fn path(x: f32) -> PaintedPath {
+        let mut builder = PathBuilder::fill();
+        let corners = [(x, 0.), (x + 10., 0.), (x + 10., 10.), (x, 10.)];
+        let points: Vec<Point<Pixels>> = corners.map(|(x, y)| point(px(x), px(y))).to_vec();
+        builder.add_polygon(&points, true);
+        PaintedPath::new(
+            builder.build().unwrap(),
+            1.,
+            ContentMask {
+                bounds: Bounds::new(point(px(x), px(0.)), size(px(10.), px(10.))),
+            },
+            Hsla::default().into(),
+        )
+    }
+
+    #[test]
+    fn external_textures_are_drawn_in_paint_order_among_other_primitives() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(external_texture(0., 1));
+        scene.insert_primitive(path(0.));
+        scene.insert_primitive(polychrome_sprite(0.));
+        scene.insert_primitive(external_texture(0., 2));
+        scene.insert_primitive(quad(0.));
+        assert_eq!(
+            batch_labels(&mut scene),
+            [
+                "quads (1)",
+                "external textures (1) of texture 1",
+                "paths (1)",
+                "polychrome sprites (1) on atlas 0",
+                "external textures (1) of texture 2",
+                "quads (1)",
+            ]
+        );
+    }
+
+    #[test]
+    fn adjacent_external_textures_of_one_texture_form_one_batch() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(external_texture(0., 7));
+        scene.insert_primitive(external_texture(0., 7));
+        scene.insert_primitive(external_texture(20., 7));
+        assert_eq!(
+            batch_labels(&mut scene),
+            ["external textures (3) of texture 7"]
+        );
+    }
+
+    #[test]
+    fn external_textures_of_different_textures_form_separate_batches() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(external_texture(0., 2));
+        scene.insert_primitive(external_texture(0., 1));
+        scene.insert_primitive(external_texture(20., 2));
+        assert_eq!(
+            batch_labels(&mut scene),
+            [
+                "external textures (1) of texture 2",
+                "external textures (1) of texture 1",
+                "external textures (1) of texture 2",
+            ]
+        );
     }
 
     #[test]

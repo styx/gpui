@@ -817,6 +817,9 @@ impl MetalRenderer {
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
+                // Metal windows have no external texture host, so nothing can
+                // be registered to draw.
+                PrimitiveBatch::ExternalTextures { .. } => {}
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }

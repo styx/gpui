@@ -1609,6 +1609,9 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
+                    // No window hands out an external texture host yet, so
+                    // nothing can be registered to draw.
+                    PrimitiveBatch::ExternalTextures { .. } => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }

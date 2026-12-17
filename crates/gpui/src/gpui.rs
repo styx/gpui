@@ -43,6 +43,7 @@ mod easing;
 mod element;
 mod elements;
 mod executor;
+mod external_texture;
 mod file_system;
 mod focus;
 mod geometry;
@@ -180,6 +181,9 @@ pub use executor::{
     BackgroundExecutor, DedicatedBuilder, DedicatedExecutor, FallibleTask, ForegroundExecutor,
     Instant, Priority, SchedulerLocalExecutor, SendForegroundExecutor, Task, TaskExt, Timer,
 };
+pub use external_texture::{
+    ExternalTextureHost, ExternalTextureId, ExternalTextureOptions, TextureSampling,
+};
 pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
 pub use geometry::{
     AbsoluteLength, Along, Anchor, Axis, Bounds, BoundsRefinement, Corners, CornersRefinement,
@@ -281,9 +285,9 @@ pub use profiler::{
 pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
 pub use scene::{
     BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
-    PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
-    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
-    quad_depth_scale,
+    PaintExternalTexture, PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite,
+    Primitive, PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline,
+    quad_depth, quad_depth_scale,
 };
 pub use shared_uri::SharedUri;
 pub use spring::{

@@ -11,11 +11,12 @@ use crate::{
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
     BorderStyle, Bounds, BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode,
     CursorStyle, Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter,
-    FileDropEvent, FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-    HitboxId, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext,
-    KeyDownEvent, KeyEvent, Keystroke, LayoutId, Modifiers, ModifiersChangedEvent,
-    MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId,
-    PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    ExternalTextureHost, ExternalTextureId, ExternalTextureOptions, FileDropEvent, FocusHandle,
+    FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, ImageId,
+    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintExternalTexture, PaintedPath,
+    Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems,
     Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, ResizeEdge,
     SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
@@ -5973,6 +5974,45 @@ impl Window {
         });
     }
 
+    /// Paints a texture registered with this window's
+    /// [`ExternalTextureHost`] into `bounds`, stretching it to fill them, at
+    /// the current z-index.
+    ///
+    /// An id that is no longer registered when the frame is drawn is skipped.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_external_texture(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        texture: ExternalTextureId,
+        options: ExternalTextureOptions,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let ExternalTextureOptions {
+            corner_radii,
+            opacity,
+            sampling,
+        } = options;
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        let corner_radii = corner_radii
+            .scale(self.scale_factor())
+            .clamp_radii_for_quad_size(bounds.size);
+        let opacity = opacity * self.element_opacity();
+        self.next_frame
+            .scene
+            .insert_primitive(PaintExternalTexture {
+                order: 0,
+                bounds,
+                content_mask,
+                texture,
+                corner_radii,
+                opacity,
+                sampling,
+            });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(
@@ -7783,6 +7823,16 @@ impl Window {
     /// Currently returns None on Mac and Windows.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
+    }
+
+    /// The renderer's host for textures that elements render themselves and
+    /// paint with [`Self::paint_external_texture`]. See [`ExternalTextureHost`]
+    /// for how to use it.
+    ///
+    /// Returns `None` on platforms whose renderer does not support external
+    /// textures yet.
+    pub fn external_texture_host(&self) -> Option<Arc<dyn ExternalTextureHost>> {
+        self.platform_window.external_texture_host()
     }
 
     /// Perform titlebar double-click action.
@@ -11481,6 +11531,47 @@ mod tests {
                 assert_eq!(quad.corner_radii, expected);
             }
         });
+    }
+
+    #[gpui::test]
+    fn test_paint_external_texture(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            window.next_frame.scene.clear();
+            let bounds = Bounds::new(point(px(0.3), px(0.6)), size(px(17.), px(11.)));
+            let texture = crate::ExternalTextureId::new(std::num::NonZeroU64::MIN);
+            window.with_element_opacity(Some(0.5), |window| {
+                window.paint_external_texture(
+                    bounds,
+                    texture,
+                    crate::ExternalTextureOptions {
+                        corner_radii: Corners::all(px(100.)),
+                        opacity: 0.8,
+                        sampling: crate::TextureSampling::Nearest,
+                    },
+                );
+            });
+            let expected_bounds = window.snap_bounds(bounds);
+            let [painted] = window.next_frame.scene.external_textures.as_slice() else {
+                panic!("expected one external texture");
+            };
+            assert_eq!(painted.texture, texture);
+            assert_eq!(painted.bounds, expected_bounds);
+            assert_eq!(painted.content_mask, window.snapped_content_mask());
+            assert_eq!(
+                painted.corner_radii,
+                Corners::all(px(100.))
+                    .scale(window.scale_factor())
+                    .clamp_radii_for_quad_size(expected_bounds.size),
+            );
+            assert_eq!(painted.opacity, 0.4);
+            assert_eq!(painted.sampling, crate::TextureSampling::Nearest);
+        });
+    }
+
+    #[gpui::test]
+    fn test_external_texture_host_is_none_without_renderer_support(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, _| assert!(window.external_texture_host().is_none()));
     }
 
     struct PaintTestView(Rc<dyn Fn(&mut Window)>);
