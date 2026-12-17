@@ -187,6 +187,10 @@ rand = { workspace = true, default-features = true }
 static_assertions = "1.1"
 gpui_scheduler = { workspace = true, features = ["test-support"] }
 
+# The `external_texture` example renders with wgpu on GPUI's device.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+gpui_renderer_wgpu.workspace = true
+
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 http_client = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
@@ -213,6 +217,10 @@ path = "examples/native_view.rs"
 [[example]]
 name = "native_view_appkit_field"
 path = "examples/native_view_appkit_field.rs"
+
+[[example]]
+name = "external_texture"
+path = "examples/external_texture.rs"
 
 [[example]]
 name = "hello_world"

@@ -2164,6 +2164,7 @@ dependencies = [
  "gpui_platform",
  "gpui_platform_web",
  "gpui_refineable",
+ "gpui_renderer_wgpu",
  "gpui_scheduler",
  "gpui_shared_string",
  "gpui_sum_tree",
