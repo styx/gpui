@@ -2131,6 +2131,15 @@ impl PlatformWindow for X11Window {
         client.update_ime_position(bounds);
     }
 
+    fn external_texture_host(&self) -> Option<Arc<dyn gpui::ExternalTextureHost>> {
+        self.0
+            .state
+            .borrow()
+            .renderer
+            .as_ref()?
+            .external_texture_host()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.0.state.borrow().renderer.as_ref()?.gpu_specs()
     }

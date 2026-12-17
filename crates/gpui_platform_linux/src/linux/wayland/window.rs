@@ -2254,6 +2254,10 @@ impl PlatformWindow for WaylandWindow {
         state.client.update_ime_position(bounds);
     }
 
+    fn external_texture_host(&self) -> Option<Arc<dyn gpui::ExternalTextureHost>> {
+        self.borrow().renderer.as_ref()?.external_texture_host()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.borrow().renderer.as_ref()?.gpu_specs()
     }

@@ -1,3 +1,4 @@
+use crate::WgpuTextureHost;
 #[cfg(not(target_family = "wasm"))]
 use crate::{WgpuRenderer, WgpuSurfaceConfig};
 #[cfg(not(target_family = "wasm"))]
@@ -19,7 +20,11 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
+    texture_host: Arc<WgpuTextureHost>,
 }
+
+/// Features that devices are created with when their adapter supports them.
+static OPTIONAL_FEATURES: Mutex<wgpu::Features> = Mutex::new(wgpu::Features::empty());
 
 /// Errors reported by wgpu's device-wide callbacks.
 ///
@@ -300,16 +305,24 @@ impl WgpuContext {
             adapter.get_info().backend
         );
         let backend = WgpuBackend::Native(adapter.get_info().backend);
+        let device = Arc::new(device);
+        let queue = Arc::new(queue);
+        let texture_host = Arc::new(WgpuTextureHost::new(
+            &adapter,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+        ));
 
         Self {
             instance,
             adapter,
-            device: Arc::new(device),
-            queue: Arc::new(queue),
+            device,
+            queue,
             backend,
             dual_source_blending,
             color_texture_format,
             errors,
+            texture_host,
         }
     }
 
@@ -412,15 +425,23 @@ impl WgpuContext {
             device.limits(),
         );
 
+        let device = Arc::new(device);
+        let queue = Arc::new(queue);
+        let texture_host = Arc::new(WgpuTextureHost::new(
+            &adapter,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+        ));
         let context = Self {
             instance,
             adapter,
-            device: Arc::new(device),
-            queue: Arc::new(queue),
+            device,
+            queue,
             backend,
             dual_source_blending,
             color_texture_format,
             errors,
+            texture_host,
         };
         Ok(PreparedWebGraphics { context, surface })
     }
@@ -432,7 +453,7 @@ impl WgpuContext {
             .features()
             .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
 
-        let mut required_features = wgpu::Features::empty();
+        let mut required_features = adapter.features() & *OPTIONAL_FEATURES.lock();
         // Lets benchmarks measure frames on the GPU when the adapter supports it.
         #[cfg(feature = "bench-support")]
         {
@@ -835,6 +856,20 @@ impl WgpuContext {
     pub fn errors(&self) -> &Arc<DeviceErrorState> {
         &self.errors
     }
+
+    /// The host through which elements share this context's device and
+    /// register textures for the renderers on it to draw.
+    pub fn texture_host(&self) -> &Arc<WgpuTextureHost> {
+        &self.texture_host
+    }
+
+    /// Asks for `features` on every device created from now on, including
+    /// after a device loss, when the adapter supports them. Repeated calls add
+    /// to the request. Call it before the first window opens; read what was
+    /// granted from `device.features()`.
+    pub fn request_optional_features(features: wgpu::Features) {
+        *OPTIONAL_FEATURES.lock() |= features;
+    }
 }
 
 fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
@@ -975,6 +1010,26 @@ mod tests {
         // GL reports no device ID, so a virtual GPU behind GL's "other" type loses to it.
         let virtual_gpu = adapter_info(wgpu::DeviceType::VirtualGpu, 0x1af4, 0x1050);
         assert!(!vulkan_choice_is_final(&virtual_gpu, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_features_are_granted_where_the_adapter_supports_them() -> anyhow::Result<()> {
+        let optional = wgpu::Features::DEPTH32FLOAT_STENCIL8
+            | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+            | wgpu::Features::TIMESTAMP_QUERY;
+        super::WgpuContext::request_optional_features(optional);
+        let (context, _) = super::WgpuContext::new_headless()?;
+
+        let (device, ..) = gpui::block_on(super::WgpuContext::create_device(&context.adapter))?;
+
+        let supported = context.adapter.features() & optional;
+        assert!(
+            !supported.is_empty(),
+            "the test adapter supports none of {optional:?}"
+        );
+        assert_eq!(device.features() & optional, supported);
+        Ok(())
     }
 
     #[test]

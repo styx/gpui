@@ -1,11 +1,13 @@
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+use crate::external_texture_host::TextureColorEncoding;
+use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, WgpuTextureHost};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, Corners, DevicePixels, ExternalTextureId, GpuSpecs,
+    PaintExternalTexture, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, TextureSampling,
+    get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -93,6 +95,47 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
     }
 }
 
+/// `ExternalTexture` in `shaders.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ExternalTextureInstance {
+    bounds: PodBounds,
+    content_mask: PodBounds,
+    corner_radii: [f32; 4],
+    opacity: f32,
+    sampling: u32,
+    color_encoding: u32,
+    pad: u32,
+}
+
+impl ExternalTextureInstance {
+    fn new(texture: &PaintExternalTexture, color_encoding: TextureColorEncoding) -> Self {
+        let Corners {
+            top_left,
+            top_right,
+            bottom_right,
+            bottom_left,
+        } = texture.corner_radii;
+        Self {
+            bounds: texture.bounds.into(),
+            content_mask: texture.content_mask.bounds.into(),
+            corner_radii: [top_left.0, top_right.0, bottom_right.0, bottom_left.0],
+            opacity: texture.opacity,
+            // Values of `EXTERNAL_TEXTURE_SAMPLING_*` in the shader.
+            sampling: match texture.sampling {
+                TextureSampling::Linear => 0,
+                TextureSampling::Nearest => 1,
+            },
+            // Values of `EXTERNAL_TEXTURE_COLOR_*` in the shader.
+            color_encoding: match color_encoding {
+                TextureColorEncoding::Srgb => 0,
+                TextureColorEncoding::Linear => 1,
+            },
+            pad: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct SurfaceParams {
@@ -131,6 +174,7 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
+    external_textures: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
@@ -168,6 +212,7 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+    external_textures: InstanceBinding,
 }
 
 struct WgpuBindGroupLayouts {
@@ -175,6 +220,7 @@ struct WgpuBindGroupLayouts {
     instances: wgpu::BindGroupLayout,
     path_tiles: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
+    external_texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
 }
 
@@ -201,6 +247,13 @@ struct WgpuResources {
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
+    texture_host: Arc<WgpuTextureHost>,
+    external_linear_sampler: wgpu::Sampler,
+    external_nearest_sampler: wgpu::Sampler,
+    /// Bind groups of the external textures the last frame painted.
+    external_texture_bind_groups: FxHashMap<ExternalTextureId, CachedExternalTexture>,
+    /// Painted ids that are not registered, so that each is logged only once.
+    missing_external_textures: FxHashSet<ExternalTextureId>,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
@@ -208,6 +261,12 @@ struct WgpuResources {
 
 struct CachedTextureBindGroup {
     texture_generation: u64,
+    bind_group: wgpu::BindGroup,
+}
+
+struct CachedExternalTexture {
+    revision: u64,
+    color_encoding: TextureColorEncoding,
     bind_group: wgpu::BindGroup,
 }
 
@@ -683,6 +742,30 @@ impl WgpuRendererCore {
             ],
         });
 
+        let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let external_texture = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("external_texture_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                sampler_entry(1),
+                sampler_entry(2),
+            ],
+        });
+
         let surfaces = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("surfaces_layout"),
             entries: &[
@@ -732,6 +815,7 @@ impl WgpuRendererCore {
             instances,
             path_tiles,
             texture,
+            external_texture,
             surfaces,
         }
     }
@@ -1021,6 +1105,19 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let external_textures = create_pipeline(
+            "external_textures",
+            "vs_external_texture",
+            "fs_external_texture",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.external_texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            false,
+            &shader_module,
+        );
+
         let surfaces = create_pipeline(
             "surfaces",
             "vs_surface",
@@ -1043,6 +1140,7 @@ impl WgpuRendererCore {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            external_textures,
             surfaces,
             premultiplied_alpha,
         }
@@ -1132,6 +1230,13 @@ impl WgpuRenderer {
             driver_name: adapter_info.driver.clone(),
             driver_info: adapter_info.driver_info.clone(),
         })
+    }
+
+    /// The host for textures this renderer can draw, or `None` once its GPU
+    /// resources have been released.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn external_texture_host(&self) -> Option<Arc<dyn gpui::ExternalTextureHost>> {
+        Some(self.core()?.resources.texture_host.clone())
     }
 
     pub fn max_texture_size(&self) -> u32 {
@@ -1256,6 +1361,16 @@ impl WgpuRendererCore {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let external_linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("external_linear_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let external_nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("external_nearest_sampler"),
+            ..Default::default()
+        });
         let uniform_alignment = device.limits().min_uniform_buffer_offset_alignment as u64;
         let globals_size = std::mem::size_of::<GlobalParams>() as u64;
         let gamma_size = std::mem::size_of::<GammaParams>() as u64;
@@ -1337,6 +1452,11 @@ impl WgpuRendererCore {
                 bind_group_layouts,
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
+                texture_host: Arc::clone(context.texture_host()),
+                external_linear_sampler,
+                external_nearest_sampler,
+                external_texture_bind_groups: FxHashMap::default(),
+                missing_external_textures: FxHashSet::default(),
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
@@ -1431,12 +1551,13 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
+        self.prepare_external_textures(scene);
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
             .with_context(|| {
                 format!(
-                    "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
+                    "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites, {} external textures",
                     scene.paths.len(),
                     scene.shadows.len(),
                     scene.quads.len(),
@@ -1444,6 +1565,7 @@ impl WgpuRendererCore {
                     scene.monochrome_sprites.len(),
                     scene.subpixel_sprites.len(),
                     scene.polychrome_sprites.len(),
+                    scene.external_textures.len(),
                 )
             })?;
         let depth_scale = quad_depth_scale(scene.quads.len());
@@ -1609,9 +1731,19 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
-                    // No window hands out an external texture host yet, so
-                    // nothing can be registered to draw.
-                    PrimitiveBatch::ExternalTextures { .. } => {}
+                    PrimitiveBatch::ExternalTextures { texture, range } => {
+                        let resources = self.resources();
+                        // Unregistered ids have no bind group and are skipped.
+                        if let Some(cached) = resources.external_texture_bind_groups.get(&texture) {
+                            self.draw_textured_instances(
+                                &instance_bindings.external_textures,
+                                &cached.bind_group,
+                                &resources.pipelines.external_textures,
+                                instance_range(range),
+                                &mut pass,
+                            );
+                        }
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1700,7 +1832,95 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.polychrome_sprites,
             )?,
+            external_textures: self.write_instance_binding(
+                "external_textures_bind_group",
+                instance_offset,
+                &self.external_texture_instances(scene),
+            )?,
         })
+    }
+
+    fn external_texture_instances(&self, scene: &Scene) -> Vec<ExternalTextureInstance> {
+        let cached = &self.resources().external_texture_bind_groups;
+        scene
+            .external_textures
+            .iter()
+            .map(|texture| {
+                // Textures that are not cached are not drawn, so their encoding doesn't matter.
+                let color_encoding = cached
+                    .get(&texture.texture)
+                    .map_or(TextureColorEncoding::Srgb, |cached| cached.color_encoding);
+                ExternalTextureInstance::new(texture, color_encoding)
+            })
+            .collect()
+    }
+
+    /// Brings the bind groups of the external textures `scene` paints up to
+    /// date with the host's registry, and drops the others.
+    fn prepare_external_textures(&mut self, scene: &Scene) {
+        let mut painted = SmallVec::<[ExternalTextureId; 4]>::new();
+        for texture in &scene.external_textures {
+            if !painted.contains(&texture.texture) {
+                painted.push(texture.texture);
+            }
+        }
+        let resources = self.resources_mut();
+        resources
+            .external_texture_bind_groups
+            .retain(|id, _| painted.contains(id));
+        resources
+            .missing_external_textures
+            .retain(|id| painted.contains(id));
+
+        for id in painted {
+            let Some(registered) = resources.texture_host.registered_texture(id) else {
+                resources.external_texture_bind_groups.remove(&id);
+                if resources.missing_external_textures.insert(id) {
+                    log::debug!("Skipping external texture {id:?}, which is not registered");
+                }
+                continue;
+            };
+            resources.missing_external_textures.remove(&id);
+            if resources
+                .external_texture_bind_groups
+                .get(&id)
+                .is_some_and(|cached| cached.revision == registered.revision)
+            {
+                continue;
+            }
+            let bind_group = resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("external_texture_bind_group"),
+                    layout: &resources.bind_group_layouts.external_texture,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&registered.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(
+                                &resources.external_linear_sampler,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(
+                                &resources.external_nearest_sampler,
+                            ),
+                        },
+                    ],
+                });
+            resources.external_texture_bind_groups.insert(
+                id,
+                CachedExternalTexture {
+                    revision: registered.revision,
+                    color_encoding: registered.color_encoding,
+                    bind_group,
+                },
+            );
+        }
     }
 
     fn create_texture_bind_group(
@@ -1808,15 +2028,28 @@ impl WgpuRendererCore {
         let Some(texture) = resources.atlas_texture_bind_groups.get(&texture_id) else {
             return Ok(());
         };
+        self.draw_textured_instances(sprite_instances, &texture.bind_group, pipeline, range, pass);
+        Ok(())
+    }
+
+    fn draw_textured_instances(
+        &self,
+        instances: &InstanceBinding,
+        texture: &wgpu::BindGroup,
+        pipeline: &wgpu::RenderPipeline,
+        range: Range<u32>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        if range.is_empty() {
+            return;
+        }
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(1, &sprite_instances.bind_group, &[]);
-        pass.set_bind_group(2, &texture.bind_group, &[]);
+        pass.set_bind_group(1, &instances.bind_group, &[]);
+        pass.set_bind_group(2, texture, &[]);
         pass.draw(
             0..4,
-            sprite_instances.first_instance + range.start
-                ..sprite_instances.first_instance + range.end,
+            instances.first_instance + range.start..instances.first_instance + range.end,
         );
-        Ok(())
     }
 
     unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {
@@ -2627,6 +2860,11 @@ impl WgpuHeadlessRenderer {
         Ok(())
     }
 
+    /// The host for textures this renderer can draw.
+    pub fn external_texture_host(&self) -> &Arc<WgpuTextureHost> {
+        &self.core.resources.texture_host
+    }
+
     fn check_gpu_errors(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.context.device_lost(),
@@ -3076,6 +3314,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+        assert_eq!(std::mem::size_of::<ExternalTextureInstance>(), 16 * 4);
     }
 
     #[test]
@@ -3253,5 +3492,376 @@ mod tests {
                 view: Bgra8UnormSrgb,
             })
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod external_texture_tests {
+    use super::*;
+    use gpui::{
+        BorderStyle, ContentMask, Corners, DrawOrder, Edges, ExternalTextureId, Hsla,
+        PaintExternalTexture, PlatformHeadlessRenderer, Point, Quad, TextureSampling,
+    };
+
+    const TARGET: Size<DevicePixels> = Size {
+        width: DevicePixels(32),
+        height: DevicePixels(32),
+    };
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: Point {
+                x: x.into(),
+                y: y.into(),
+            },
+            size: Size {
+                width: width.into(),
+                height: height.into(),
+            },
+        }
+    }
+
+    fn paint(texture: ExternalTextureId, bounds: Bounds<ScaledPixels>) -> PaintExternalTexture {
+        PaintExternalTexture {
+            order: DrawOrder::default(),
+            bounds,
+            content_mask: ContentMask { bounds },
+            texture,
+            corner_radii: Corners::default(),
+            opacity: 1.,
+            sampling: TextureSampling::Linear,
+        }
+    }
+
+    fn scene(primitives: impl IntoIterator<Item = gpui::Primitive>) -> Scene {
+        let mut scene = Scene::default();
+        for primitive in primitives {
+            scene.insert_primitive(primitive);
+        }
+        scene.finish();
+        scene
+    }
+
+    /// A `width` × `height` texture of `format` filled with `texel`, row by row.
+    fn texture(
+        host: &WgpuTextureHost,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        texels: &[u8],
+    ) -> wgpu::Texture {
+        let texture = host.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("external_texture_test"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let bytes_per_texel = texels.len() as u32 / (width * height);
+        host.queue().write_texture(
+            texture.as_image_copy(),
+            texels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * bytes_per_texel),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        texture
+    }
+
+    fn solid_rgba8(host: &WgpuTextureHost, rgba: [u8; 4]) -> wgpu::Texture {
+        texture(
+            host,
+            wgpu::TextureFormat::Rgba8Unorm,
+            4,
+            4,
+            &rgba.repeat(16),
+        )
+    }
+
+    /// The pixel at `x`, `y` as RGB.
+    fn rgb_at(image: &gpui::BgraImage, x: usize, y: usize) -> [u8; 3] {
+        let [blue, green, red, _] = image.pixels()[y * TARGET.width.0 as usize + x];
+        [red, green, blue]
+    }
+
+    fn assert_close(actual: [u8; 3], expected: [u8; 3]) {
+        let close = actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual.abs_diff(expected) <= 1);
+        assert!(close, "{actual:?} is not within 1 of {expected:?}");
+    }
+
+    /// Renders a frame that paints only a texture filled with `rgba` at `bounds`.
+    fn render_solid(
+        rgba: [u8; 4],
+        bounds: Bounds<ScaledPixels>,
+    ) -> anyhow::Result<gpui::BgraImage> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let host = Arc::clone(renderer.external_texture_host());
+        let registration = host.register(&solid_rgba8(&host, rgba))?;
+        renderer.render_scene_to_image(&scene([paint(registration.id(), bounds).into()]), TARGET)
+    }
+
+    #[test]
+    fn draws_the_texture_where_it_is_painted() -> anyhow::Result<()> {
+        let image = render_solid([200, 40, 10, 255], bounds(8., 8., 16., 16.))?;
+
+        assert_eq!(rgb_at(&image, 16, 16), [200, 40, 10]);
+        assert_eq!(rgb_at(&image, 8, 8), [200, 40, 10]);
+        assert_eq!(rgb_at(&image, 7, 16), [0, 0, 0]);
+        assert_eq!(rgb_at(&image, 24, 16), [0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn rendering_submitted_before_a_frame_shows_in_that_frame() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let host = Arc::clone(renderer.external_texture_host());
+        let target = host.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("external_texture_render_target"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let registration = host.register(&target)?;
+        let painted = scene([paint(registration.id(), bounds(0., 0., 32., 32.)).into()]);
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        for (red, green) in [(1.0, 0.0), (0.0, 1.0)] {
+            let mut encoder = host
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("external_texture_clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: red,
+                            g: green,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                ..Default::default()
+            });
+            host.queue().submit([encoder.finish()]);
+
+            let image = renderer.render_scene_to_image(&painted, TARGET)?;
+
+            let expected = [(red * 255.) as u8, (green * 255.) as u8, 0];
+            assert_eq!(rgb_at(&image, 16, 16), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linear_textures_are_encoded_to_srgb() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let host = Arc::clone(renderer.external_texture_host());
+        // sRGB-encoded 0.5 decodes to linear 0.214, and is encoded back on output.
+        let srgb = host.register(&texture(
+            &host,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            1,
+            1,
+            &[128, 128, 128, 255],
+        ))?;
+        // Linear 0.5 and 1.0 as half floats; linear 0.5 is sRGB 188.
+        let half = |bits: u16| bits.to_le_bytes();
+        let float = host.register(&texture(
+            &host,
+            wgpu::TextureFormat::Rgba16Float,
+            1,
+            1,
+            &[half(0x3800), half(0x3C00), half(0), half(0x3C00)].concat(),
+        ))?;
+
+        let image = renderer.render_scene_to_image(
+            &scene([
+                paint(srgb.id(), bounds(0., 0., 16., 32.)).into(),
+                paint(float.id(), bounds(16., 0., 16., 32.)).into(),
+            ]),
+            TARGET,
+        )?;
+
+        assert_close(rgb_at(&image, 8, 16), [128, 128, 128]);
+        assert_close(rgb_at(&image, 24, 16), [188, 255, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn premultiplied_texels_blend_like_straight_colors() -> anyhow::Result<()> {
+        // Half-transparent white, premultiplied: drawn over black it is half gray.
+        let image = render_solid([128, 128, 128, 128], bounds(0., 0., 32., 32.))?;
+
+        assert_close(rgb_at(&image, 16, 16), [128, 128, 128]);
+        Ok(())
+    }
+
+    #[test]
+    fn nearest_sampling_keeps_hard_texel_edges() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let host = Arc::clone(renderer.external_texture_host());
+        let red_then_blue = host.register(&texture(
+            &host,
+            wgpu::TextureFormat::Rgba8Unorm,
+            2,
+            1,
+            &[255, 0, 0, 255, 0, 0, 255, 255],
+        ))?;
+        let stretched = |y: f32, sampling: TextureSampling| PaintExternalTexture {
+            sampling,
+            ..paint(red_then_blue.id(), bounds(0., y, 32., 16.))
+        };
+
+        let image = renderer.render_scene_to_image(
+            &scene([
+                stretched(0., TextureSampling::Nearest).into(),
+                stretched(16., TextureSampling::Linear).into(),
+            ]),
+            TARGET,
+        )?;
+
+        assert_eq!(rgb_at(&image, 15, 8), [255, 0, 0]);
+        assert_eq!(rgb_at(&image, 16, 8), [0, 0, 255]);
+        let blended = rgb_at(&image, 15, 24);
+        assert!(blended[0] > 0 && blended[2] > 0, "{blended:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn clipping_corners_and_opacity_match_a_quad_of_the_same_bounds() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let host = Arc::clone(renderer.external_texture_host());
+        let registration = host.register(&solid_rgba8(&host, [255, 0, 0, 255]))?;
+        let shape = bounds(4., 4., 24., 24.);
+        let clip = ContentMask {
+            bounds: bounds(0., 0., 32., 20.),
+        };
+        let corner_radii = Corners {
+            top_left: 8.0.into(),
+            top_right: 3.0.into(),
+            bottom_right: 6.0.into(),
+            bottom_left: 0.0.into(),
+        };
+
+        let quad = Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds: shape,
+            content_mask: clip,
+            background: Hsla {
+                a: 0.5,
+                ..gpui::red()
+            }
+            .into(),
+            border_color: Hsla::transparent_black(),
+            corner_radii,
+            border_widths: Edges::default(),
+        };
+        let texture = PaintExternalTexture {
+            content_mask: clip,
+            corner_radii,
+            opacity: 0.5,
+            ..paint(registration.id(), shape)
+        };
+
+        let quad_image = renderer.render_scene_to_image(&scene([quad.into()]), TARGET)?;
+        let texture_image = renderer.render_scene_to_image(&scene([texture.into()]), TARGET)?;
+
+        assert_eq!(quad_image.pixels(), texture_image.pixels());
+        Ok(())
+    }
+
+    #[test]
+    fn unregistered_textures_are_skipped() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let host = Arc::clone(renderer.external_texture_host());
+        let registration = host.register(&solid_rgba8(&host, [255, 255, 255, 255]))?;
+        let painted = scene([paint(registration.id(), bounds(0., 0., 32., 32.)).into()]);
+        renderer.render_scene(&painted, TARGET)?;
+
+        drop(registration);
+        let image = renderer.render_scene_to_image(&painted, TARGET)?;
+
+        assert_eq!(rgb_at(&image, 16, 16), [0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_every_frame_keeps_one_bind_group() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let host = Arc::clone(renderer.external_texture_host());
+        let registration = host.register(&solid_rgba8(&host, [0, 0, 0, 255]))?;
+        let painted = scene([paint(registration.id(), bounds(0., 0., 32., 32.)).into()]);
+
+        for frame in 1..=60u8 {
+            registration.replace(&solid_rgba8(&host, [frame, 0, 0, 255]))?;
+            renderer.render_scene(&painted, TARGET)?;
+            assert_eq!(
+                renderer.core.resources.external_texture_bind_groups.len(),
+                1
+            );
+        }
+        let image = renderer.render_scene_to_image(&painted, TARGET)?;
+
+        assert_eq!(rgb_at(&image, 16, 16), [60, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn bind_groups_of_textures_no_longer_painted_are_released() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let host = Arc::clone(renderer.external_texture_host());
+        let registration = host.register(&solid_rgba8(&host, [0, 0, 0, 255]))?;
+        renderer.render_scene(
+            &scene([paint(registration.id(), bounds(0., 0., 32., 32.)).into()]),
+            TARGET,
+        )?;
+        assert_eq!(
+            renderer.core.resources.external_texture_bind_groups.len(),
+            1
+        );
+
+        renderer.render_scene(&scene([]), TARGET)?;
+
+        assert!(
+            renderer
+                .core
+                .resources
+                .external_texture_bind_groups
+                .is_empty()
+        );
+        Ok(())
     }
 }

@@ -2545,6 +2545,7 @@ dependencies = [
  "raw-window-handle",
  "smallvec",
  "swash",
+ "thiserror 2.0.21",
  "unicode-bidi",
  "unicode-script",
  "unicode-segmentation",

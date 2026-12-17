@@ -1551,6 +1551,71 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 
+// --- external textures --- //
+
+struct ExternalTexture {
+    bounds: Bounds,
+    content_mask: Bounds,
+    corner_radii: Corners,
+    opacity: f32,
+    sampling: u32,
+    color_encoding: u32,
+    pad: u32,
+}
+
+const EXTERNAL_TEXTURE_SAMPLING_NEAREST: u32 = 1u;
+const EXTERNAL_TEXTURE_COLOR_LINEAR: u32 = 1u;
+
+@group(2) @binding(0) var t_external: texture_2d<f32>;
+@group(2) @binding(1) var s_external_linear: sampler;
+@group(2) @binding(2) var s_external_nearest: sampler;
+
+struct ExternalTextureVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) texture_position: vec2<f32>,
+    @location(1) @interpolate(flat) opacity: f32,
+    @location(2) @interpolate(flat) bounds: vec4<f32>,
+    @location(3) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(4) @interpolate(flat) sampling: u32,
+    @location(5) @interpolate(flat) color_encoding: u32,
+}
+
+@vertex
+fn vs_external_texture(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> ExternalTextureVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let texture = load_external_texture(instance_id);
+
+    var out = ExternalTextureVarying();
+    let clipped = clip_to_mask(unit_vertex, texture.bounds, texture.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    // The whole texture fills the unclipped bounds.
+    out.texture_position = clipped.unit_vertex;
+    out.opacity = texture.opacity;
+    out.bounds = vec4<f32>(texture.bounds.origin, texture.bounds.size);
+    out.corner_radii = corners_to_vec4(texture.corner_radii);
+    out.sampling = texture.sampling;
+    out.color_encoding = texture.color_encoding;
+    return out;
+}
+
+@fragment
+fn fs_external_texture(input: ExternalTextureVarying) -> @location(0) vec4<f32> {
+    // Both samples are taken because implicit-derivative sampling must stay in
+    // uniform control flow, and the sampling mode varies per instance.
+    let linear_sample = textureSample(t_external, s_external_linear, input.texture_position);
+    let nearest_sample = textureSample(t_external, s_external_nearest, input.texture_position);
+    let sample = select(linear_sample, nearest_sample,
+        input.sampling == EXTERNAL_TEXTURE_SAMPLING_NEAREST);
+
+    // External textures are premultiplied, but `blend_color` takes straight alpha.
+    var color = select(vec3<f32>(0.0), sample.rgb / sample.a, sample.a > 0.0);
+    color = select(color, linear_to_srgb(color),
+        input.color_encoding == EXTERNAL_TEXTURE_COLOR_LINEAR);
+    let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw),
+        vec4_to_corners(input.corner_radii));
+    return blend_color(vec4<f32>(color, sample.a), input.opacity * saturate(0.5 - distance));
+}
+
 // --- surfaces --- //
 
 struct SurfaceParams {
