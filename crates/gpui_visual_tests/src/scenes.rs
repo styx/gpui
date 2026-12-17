@@ -1,5 +1,6 @@
 mod composite;
 mod draw_order;
+mod external_textures;
 mod images;
 mod path_geometry;
 mod primitives;
@@ -17,6 +18,12 @@ pub use text::{SCRIPT_SAMPLES, WRAPPED_SCRIPT_SAMPLES};
 /// don't change what is drawn after them.
 pub fn atlas_filler(seed: u32) -> SceneSpec {
     composite::atlas_filler(seed)
+}
+
+/// The `external_textures` scene of the catalog with quads in place of its textures. Where the
+/// renderer composites external textures, both render the same images.
+pub fn external_textures_drawn_as_quads() -> SceneSpec {
+    external_textures::external_textures_drawn_as_quads().with_variants(SHAPES)
 }
 
 /// Shapes blend the same way on both backdrops, so a dark image would repeat the light one in
@@ -57,6 +64,7 @@ pub fn catalog() -> Vec<SceneSpec> {
         primitives::shadows(),
         primitives::opacity_blend().with_variants(SHAPES),
         draw_order::draw_order().with_variants(SHAPES),
+        external_textures::external_textures().with_variants(SHAPES),
         primitives::content_masks().with_variants(SHAPES),
         primitives::paths().with_variants(SHAPES),
         path_geometry::path_geometry().with_variants(SHAPES),

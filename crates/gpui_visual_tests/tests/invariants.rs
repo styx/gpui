@@ -1,6 +1,7 @@
 //! Properties of the scene catalog's rendering that hold on every platform without a reference
 //! image: rendering is repeatable, translating a scene translates its pixels, cached views paint
-//! like uncached ones, and filling the sprite atlas doesn't change what is drawn after it.
+//! like uncached ones, filling the sprite atlas doesn't change what is drawn after it, and
+//! external textures paint like quads.
 //!
 //! On a mismatch, the two images and a difference image are written to the test's temporary
 //! directory, which the failure message names.
@@ -138,6 +139,34 @@ fn filling_the_atlas_does_not_change_later_frames() -> Result<()> {
             anyhow::bail!("render_in_sequence returned no images for {name}");
         };
         mismatches.extend(compare(name, "after_filling_atlas", before, after, 0));
+    }
+    report(mismatches)
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn external_textures_paint_like_quads_of_their_color() -> Result<()> {
+    /// How much a channel may differ between a texture and a quad of the same color. The quad's
+    /// color goes through `Hsla`, which can round a channel by one.
+    const COLOR_ROUNDING_TOLERANCE: u8 = 1;
+
+    let mut renderer = SceneRenderer::new()?;
+    let mut mismatches = Vec::new();
+    let scenes = catalog();
+    let textures = find(&scenes, "external_textures");
+    let quads = gpui_visual_tests::external_textures_drawn_as_quads();
+    for variant in textures.variants.iter() {
+        let textures = renderer.render(textures, variant)?;
+        let quads = renderer.render(&quads, variant)?;
+        for (textures, quads) in textures.iter().zip(&quads) {
+            mismatches.extend(compare(
+                &textures.file_stem,
+                "drawn_as_quads",
+                &quads.image,
+                &textures.image,
+                COLOR_ROUNDING_TOLERANCE,
+            ));
+        }
     }
     report(mismatches)
 }

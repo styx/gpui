@@ -21,7 +21,12 @@ doctest = false
 # feature the crate only compares images, so that `cargo check --workspace` checks the other
 # crates without `test-support`, and `compare_scenes` builds without GPUI. Tests turn it on
 # through the dev-dependency below.
-test-support = ["dep:gpui", "dep:gpui_platform", "gpui/test-support"]
+test-support = [
+    "dep:gpui",
+    "dep:gpui_platform",
+    "dep:gpui_renderer_wgpu",
+    "gpui/test-support",
+]
 
 [[bin]]
 name = "render_scenes"
@@ -47,6 +52,10 @@ gpui_platform = { workspace = true, optional = true, features = ["headless-rende
 image = { workspace = true, features = ["png"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+
+# The `external_textures` scene registers a wgpu texture with the window's renderer.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+gpui_renderer_wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 gpui_visual_tests = { path = ".", features = ["test-support"] }

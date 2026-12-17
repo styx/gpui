@@ -100,6 +100,8 @@ tests are slow, so only the daily Visual workflow runs them in CI:
 - A scene drawn as a cached view, reusing its paint from the frame before, looks the same as
   one painted anew.
 - Filling the sprite atlas with large images between two renders of a scene doesn't change it.
+- On Linux, where the renderer composites external textures, the `external_textures` scene looks
+  the same as a copy of it that paints quads of the texture's color instead.
 
 On a failure, the images and a difference image are written under `target/tmp/visual_invariants`.
 

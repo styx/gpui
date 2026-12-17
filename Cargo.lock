@@ -2606,6 +2606,7 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
+ "gpui_renderer_wgpu",
  "gpui_visual_tests",
  "image",
  "serde",

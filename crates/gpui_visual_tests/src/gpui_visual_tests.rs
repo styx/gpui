@@ -42,4 +42,6 @@ pub use scene::{
     SceneSpec, Variant, Variants, WHOLE_AND_FRACTIONAL_SCALES,
 };
 #[cfg(feature = "test-support")]
-pub use scenes::{SCRIPT_SAMPLES, WRAPPED_SCRIPT_SAMPLES, atlas_filler, catalog};
+pub use scenes::{
+    SCRIPT_SAMPLES, WRAPPED_SCRIPT_SAMPLES, atlas_filler, catalog, external_textures_drawn_as_quads,
+};
