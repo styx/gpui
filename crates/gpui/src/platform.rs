@@ -1596,6 +1596,12 @@ pub trait PlatformHeadlessRenderer {
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
 
+    /// The renderer's host for external textures, which the windows it draws
+    /// hand out, or `None` when the renderer cannot composite them.
+    fn external_texture_host(&self) -> Option<Arc<dyn ExternalTextureHost>> {
+        None
+    }
+
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]
     /// when this renderer can't measure GPU work.

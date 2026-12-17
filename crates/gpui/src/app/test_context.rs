@@ -1,11 +1,11 @@
 use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
     BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
-    SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem,
-    VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
+    Drawable, Element, Empty, EntityId, EventEmitter, ExternalTextureHost, ForegroundExecutor,
+    Global, InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
+    SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
+    TextSystem, VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
     app::GpuiMode,
     platform::{TestPlatform, TestWindow},
     window::{DrawPhase, ElementArenaScope},
@@ -486,6 +486,20 @@ impl TestAppContext {
     ) {
         self.test_window(window_handle)
             .simulate_visibility_change(visibility);
+    }
+
+    /// Makes [`Window::external_texture_host`] return `host` for the window,
+    /// in place of its headless renderer's host, so view code can test both
+    /// the path with external texture support and the path without. `None`
+    /// restores the renderer's host, which test windows without a headless
+    /// renderer do not have.
+    pub fn set_window_external_texture_host(
+        &self,
+        window_handle: AnyWindowHandle,
+        host: Option<Arc<dyn ExternalTextureHost>>,
+    ) {
+        self.test_window(window_handle)
+            .set_external_texture_host(host);
     }
 
     /// Simulates the platform changing how the window is decorated.
@@ -1035,6 +1049,12 @@ impl VisualTestContext {
     /// Simulates a change in whether the platform is presenting this window.
     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
         self.simulate_window_visibility_change(self.window, visibility);
+    }
+
+    /// Makes [`Window::external_texture_host`] return `host` for this window;
+    /// see [`TestAppContext::set_window_external_texture_host`].
+    pub fn set_external_texture_host(&self, host: Option<Arc<dyn ExternalTextureHost>>) {
+        self.set_window_external_texture_host(self.window, host)
     }
 
     /// Simulates the window moving to a display with a different scale factor.

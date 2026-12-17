@@ -3054,6 +3054,10 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         self.core.atlas.clone()
     }
 
+    fn external_texture_host(&self) -> Option<Arc<dyn gpui::ExternalTextureHost>> {
+        Some(self.core.resources.texture_host.clone())
+    }
+
     #[cfg(feature = "bench-support")]
     fn take_gpu_stats(&mut self) -> anyhow::Result<gpui::GpuStats> {
         let Some(profiler) = &mut self.gpu_frame_profiler else {
@@ -3626,6 +3630,20 @@ mod external_texture_tests {
         assert_eq!(rgb_at(&image, 8, 8), [200, 40, 10]);
         assert_eq!(rgb_at(&image, 7, 16), [0, 0, 0]);
         assert_eq!(rgb_at(&image, 24, 16), [0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_drawn_headless_hand_out_the_renderers_host() -> anyhow::Result<()> {
+        let renderer = WgpuHeadlessRenderer::new()?;
+        let handed_out = gpui::PlatformHeadlessRenderer::external_texture_host(&renderer)
+            .context("the headless renderer has no external texture host")?;
+
+        let host = handed_out
+            .as_any()
+            .downcast_ref::<WgpuTextureHost>()
+            .context("the host is not a WgpuTextureHost")?;
+        assert!(std::ptr::eq(host, &**renderer.external_texture_host()));
         Ok(())
     }
 

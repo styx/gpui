@@ -1032,6 +1032,10 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().renderer.gpu_specs()
     }
 
+    // `external_texture_host` keeps the default `None`: wgpu types are not
+    // `Send + Sync` on wasm, so the renderer's host cannot be an
+    // `ExternalTextureHost`, and the draw pass is untested in browsers.
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
 
     fn request_decorations(&self, _decorations: WindowDecorations) {}

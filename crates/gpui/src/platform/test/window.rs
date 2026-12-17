@@ -1,10 +1,10 @@
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
-    HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets,
-    WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
+    ExternalTextureHost, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
+    PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
     platform::test::{TestDisplay, TestPlatform},
 };
 use gpui_util::ResultExt as _;
@@ -30,6 +30,7 @@ pub(crate) struct TestWindowState {
     // TODO: Replace with `Rc`
     sprite_atlas: Arc<dyn PlatformAtlas>,
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
+    external_texture_host: Option<Arc<dyn ExternalTextureHost>>,
     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
@@ -126,6 +127,7 @@ impl TestWindow {
             handle,
             sprite_atlas,
             renderer,
+            external_texture_host: None,
             title: Default::default(),
             edited: false,
             document_path: None,
@@ -169,6 +171,12 @@ impl TestWindow {
             start_external_drag_result: false,
         })))
     }
+
+    /// See [`crate::TestAppContext::set_window_external_texture_host`].
+    pub fn set_external_texture_host(&self, host: Option<Arc<dyn ExternalTextureHost>>) {
+        self.0.lock().external_texture_host = host;
+    }
+
     pub fn simulate_close(&self) {
         let callback = self.0.lock().close_callback.take();
         if let Some(callback) = callback {
@@ -854,6 +862,14 @@ impl PlatformWindow for TestWindow {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
+    }
+
+    fn external_texture_host(&self) -> Option<Arc<dyn ExternalTextureHost>> {
+        let state = self.0.lock();
+        state
+            .external_texture_host
+            .clone()
+            .or_else(|| state.renderer.as_ref()?.external_texture_host())
     }
 
     fn window_decorations(&self) -> Decorations {

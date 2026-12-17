@@ -11574,6 +11574,133 @@ mod tests {
         window.update(|window, _| assert!(window.external_texture_host().is_none()));
     }
 
+    struct FakeExternalTextureHost;
+
+    impl crate::ExternalTextureHost for FakeExternalTextureHost {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn device_generation(&self) -> u64 {
+            1
+        }
+    }
+
+    fn assert_window_host(window: &Window, expected: Option<&Arc<dyn crate::ExternalTextureHost>>) {
+        let actual = window.external_texture_host();
+        assert_eq!(
+            actual.is_some(),
+            expected.is_some(),
+            "whether there is a host"
+        );
+        if let (Some(actual), Some(expected)) = (actual, expected) {
+            assert!(
+                Arc::ptr_eq(&actual, expected),
+                "the host is not the expected one"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_test_window_hands_out_the_external_texture_host_a_test_installs(
+        cx: &mut TestAppContext,
+    ) {
+        let host: Arc<dyn crate::ExternalTextureHost> = Arc::new(FakeExternalTextureHost);
+        let window = cx.add_empty_window();
+
+        window.set_external_texture_host(Some(host.clone()));
+        window.update(|window, _| assert_window_host(window, Some(&host)));
+
+        window.set_external_texture_host(None);
+        window.update(|window, _| assert_window_host(window, None));
+    }
+
+    struct HeadlessRendererWithHost {
+        host: Option<Arc<dyn crate::ExternalTextureHost>>,
+        atlas: Arc<dyn crate::PlatformAtlas>,
+    }
+
+    impl crate::PlatformHeadlessRenderer for HeadlessRendererWithHost {
+        fn render_scene_to_image(
+            &mut self,
+            _: &crate::Scene,
+            _: crate::Size<DevicePixels>,
+        ) -> anyhow::Result<crate::BgraImage> {
+            anyhow::bail!("this renderer only hands out an external texture host")
+        }
+
+        fn render_scene(
+            &mut self,
+            _: &crate::Scene,
+            _: crate::Size<DevicePixels>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+            self.atlas.clone()
+        }
+
+        fn external_texture_host(&self) -> Option<Arc<dyn crate::ExternalTextureHost>> {
+            self.host.clone()
+        }
+    }
+
+    fn headless_window_host(
+        renderer_host: Option<Arc<dyn crate::ExternalTextureHost>>,
+        installed_host: Option<Arc<dyn crate::ExternalTextureHost>>,
+        expected: Option<&Arc<dyn crate::ExternalTextureHost>>,
+    ) {
+        let mut cx = crate::HeadlessAppContext::with_platform(
+            Arc::new(crate::NoopTextSystem::new()),
+            Arc::new(()),
+            move || {
+                Ok(Some(Box::new(HeadlessRendererWithHost {
+                    host: renderer_host.clone(),
+                    atlas: Arc::new(crate::HeadlessAtlas::default()),
+                })))
+            },
+        );
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(10.), px(10.)), |_, cx| cx.new(|_| EmptyView))
+            .unwrap()
+            .into();
+        if let Some(installed_host) = installed_host {
+            cx.update_window(window, |_, window, _| {
+                window
+                    .platform_window
+                    .as_test()
+                    .unwrap()
+                    .set_external_texture_host(Some(installed_host));
+            })
+            .unwrap();
+        }
+        cx.update_window(window, |_, window, _| assert_window_host(window, expected))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_headless_window_hands_out_its_renderers_external_texture_host() {
+        let renderer_host: Arc<dyn crate::ExternalTextureHost> = Arc::new(FakeExternalTextureHost);
+        headless_window_host(Some(renderer_host.clone()), None, Some(&renderer_host));
+    }
+
+    #[test]
+    fn test_headless_window_without_renderer_support_has_no_external_texture_host() {
+        headless_window_host(None, None, None);
+    }
+
+    #[test]
+    fn test_external_texture_host_a_test_installs_overrides_the_renderers() {
+        let renderer_host: Arc<dyn crate::ExternalTextureHost> = Arc::new(FakeExternalTextureHost);
+        let installed_host: Arc<dyn crate::ExternalTextureHost> = Arc::new(FakeExternalTextureHost);
+        headless_window_host(
+            Some(renderer_host),
+            Some(installed_host.clone()),
+            Some(&installed_host),
+        );
+    }
+
     struct PaintTestView(Rc<dyn Fn(&mut Window)>);
 
     impl Render for PaintTestView {
